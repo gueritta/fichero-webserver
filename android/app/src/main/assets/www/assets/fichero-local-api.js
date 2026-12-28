@@ -40,6 +40,27 @@
     try { return JSON.parse(text); } catch (e) { return null; }
   }
 
+  function parseQuery(url) {
+    var out = {};
+    var qi = url.indexOf('?');
+    if (qi < 0) return out;
+    var qs = url.slice(qi + 1).split('#')[0];
+    if (!qs) return out;
+    var parts = qs.split('&');
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].split('=');
+      var k = decodeURIComponent((kv[0] || '').replace(/\+/g, ' '));
+      var v = decodeURIComponent((kv.slice(1).join('=') || '').replace(/\+/g, ' '));
+      if (k) out[k] = v;
+    }
+    return out;
+  }
+
+  function toInt(v, dflt) {
+    var n = parseInt(v, 10);
+    return isNaN(n) ? dflt : n;
+  }
+
   function readBody(init) {
     if (!init || init.body == null) return null;
     var b = init.body;
@@ -125,6 +146,43 @@
       var rp = parseJson(host.preview(JSON.stringify(pv.scene || {}), pv.previewSeq || 0));
       if (rp && rp.error) return errResponse(rp, 400);
       return jsonResponse(rp);
+    }
+
+    // ---- catalogue (vendor templates/fonts/stickers/manuals) ----------
+    // GET /api/catalogue  -> { available: boolean }
+    if (path === '/api/catalogue' && method === 'GET') {
+      var av = false;
+      try { av = !!host.catalogueAvailable(); } catch (e) { av = false; }
+      return jsonResponse({ available: av });
+    }
+
+    // GET /api/catalogue/templates?q=…&page=…&per=…
+    if (path === '/api/catalogue/templates' && method === 'GET') {
+      var qp = parseQuery(url);
+      var rt = parseJson(host.catalogueTemplates(qp.q || '', toInt(qp.page, 1), toInt(qp.per, 60)));
+      if (rt && rt.error) return errResponse(rt, 500);
+      return jsonResponse(rt);
+    }
+
+    // GET /api/catalogue/fonts
+    if (path === '/api/catalogue/fonts' && method === 'GET') {
+      var rfz = parseJson(host.catalogueFonts());
+      if (rfz && rfz.error) return errResponse(rfz, 500);
+      return jsonResponse(rfz);
+    }
+
+    // GET /api/catalogue/stickers
+    if (path === '/api/catalogue/stickers' && method === 'GET') {
+      var rsk = parseJson(host.catalogueStickers());
+      if (rsk && rsk.error) return errResponse(rsk, 500);
+      return jsonResponse(rsk);
+    }
+
+    // GET /api/catalogue/manuals
+    if (path === '/api/catalogue/manuals' && method === 'GET') {
+      var rmn = parseJson(host.catalogueManuals());
+      if (rmn && rmn.error) return errResponse(rmn, 500);
+      return jsonResponse(rmn);
     }
 
     return null; // not handled here

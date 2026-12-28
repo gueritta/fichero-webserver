@@ -356,6 +356,241 @@ object LocalStudioApi {
             "data:${mimeFor(f.name)};base64,$b64"
         } catch (e: Exception) { "" }
     }
+
+    // ---- catalogue (vendor templates/fonts/stickers/manuals) -----------
+    //
+    // Mirrors the upstream server.ts catalogue routes: the vendor catalogue lives in the
+    // scraper's SQLite cache (one table per endpoint, `key, raw` where `raw` is the API
+    // envelope holding `data.rows`). On the phone there is no `~/rea-data`; the cache is
+    // looked for under filesDir/fichero-assets/catalogue/:
+    //     fichero.sqlite3        (same schema as the scraper writes)
+    //     assets/               (downloaded previews, optional)
+    // The DB is optional: when absent every endpoint still answers with empty results and
+    // `/api/catalogue` reports available=false (the Catalogue panel shows its hint).
+
+    private fun catalogueDir(ctx: Context): File = File(root(ctx), "catalogue").apply { mkdirs() }
+    fun catalogueDbFile(ctx: Context): File = File(catalogueDir(ctx), "fichero.sqlite3")
+    fun catalogueAssetsDir(ctx: Context): File = File(catalogueDir(ctx), "assets")
+
+    /** True when a scraper SQLite cache is present on the device. */
+    @JavascriptInterface
+    fun catalogueAvailable(): Boolean = try {
+        val ctx = AppContextHolder.ctx ?: return false
+        catalogueDbFile(ctx).exists()
+    } catch (e: Exception) { false }
+
+    /**
+     * Rows of one catalogue table, parsed like server.ts's `catalogueRows()`:
+     * SELECT raw FROM "<table>", JSON.parse, then take `data` (array) or `data.rows`.
+     * Returns [] if the DB or table is missing / unreadable.
+     */
+    private fun catalogueRows(ctx: Context, table: String): List<JSONObject> {
+        val out = ArrayList<JSONObject>()
+        val dbFile = catalogueDbFile(ctx)
+        if (!dbFile.exists()) return out
+        var db: android.database.sqlite.SQLiteDatabase? = null
+        try {
+            // openDatabase loses the read-only flag on Android, but we never write here.
+            db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+            )
+            // Table names come only from our own callers (fixed literals), never from JS.
+            db.rawQuery("SELECT raw FROM \"$table\"", null).use { c ->
+                while (c.moveToNext()) {
+                    val raw = c.getString(0) ?: continue
+                    try {
+                        val p = JSONObject(raw)
+                        val d = p.opt("data")
+                        val list: JSONArray? = when {
+                            d is JSONArray -> d
+                            d is JSONObject -> d.optJSONArray("rows")
+                            else -> null
+                        }
+                        if (list != null) {
+                            for (i in 0 until list.length()) {
+                                val item = list.optJSONObject(i)
+                                if (item != null) out.add(item)
+                            }
+                        }
+                    } catch (_: Exception) { /* skip a bad row */ }
+                }
+            }
+        } catch (_: Exception) {
+            return out
+        } finally {
+            try { db?.close() } catch (_: Exception) {}
+        }
+        return out
+    }
+
+    /**
+     * GET /api/catalogue/templates?q=…&page=…&per=…
+     * Returns { total, page, per, rows } — same shape as server.ts.
+     */
+    @JavascriptInterface
+    fun catalogueTemplates(q: String, page: Int, per: Int): String {
+        return try {
+            val ctx = AppContextHolder.ctx ?: return jsonError("no context")
+            val query = q.trim().lowercase()
+            val pg = if (page < 1) 1 else page
+            val pr = per.coerceIn(1, 200).let { if (it == 0) 60 else it }
+            var rows = catalogueRows(ctx, "flutter_templates")
+            if (query.isNotEmpty()) {
+                rows = rows.filter {
+                    it.optString("name").lowercase().contains(query) ||
+                        it.optString("id").lowercase().contains(query)
+                }
+            }
+            val total = rows.size
+            val from = (pg - 1) * pr
+            val slice = if (from >= total) emptyList() else rows.subList(from, minOf(from + pr, total))
+            val arr = JSONArray()
+            for (r in slice) arr.put(r)
+            JSONObject().put("total", total).put("page", pg).put("per", pr).put("rows", arr).toString()
+        } catch (e: Exception) { jsonError(e.message ?: "catalogue templates failed") }
+    }
+
+    /** GET /api/catalogue/fonts → { fonts: [{ id, name, cover, file }] } */
+    @JavascriptInterface
+    fun catalogueFonts(): String {
+        return try {
+            val ctx = AppContextHolder.ctx ?: return jsonError("no context")
+            val arr = JSONArray()
+            for (r in catalogueRows(ctx, "typefaces")) {
+                val media = r.optJSONObject("media")
+                arr.put(JSONObject()
+                    .put("id", r.opt("id") ?: JSONObject.NULL)
+                    .put("name", r.opt("name") ?: JSONObject.NULL)
+                    .put("cover", media?.opt("cover") ?: JSONObject.NULL)
+                    .put("file", media?.opt("files") ?: JSONObject.NULL))
+            }
+            JSONObject().put("fonts", arr).toString()
+        } catch (e: Exception) { jsonError(e.message ?: "catalogue fonts failed") }
+    }
+
+    /** GET /api/catalogue/stickers → { packs: [{ name, items: [cover…] }] } */
+    @JavascriptInterface
+    fun catalogueStickers(): String {
+        return try {
+            val ctx = AppContextHolder.ctx ?: return jsonError("no context")
+            val packs = JSONArray()
+            for (p in catalogueRows(ctx, "stickers")) {
+                val items = JSONArray()
+                val labels = p.optJSONArray("stickerlabel")
+                if (labels != null) {
+                    for (i in 0 until labels.length()) {
+                        val cover = labels.optJSONObject(i)?.optJSONObject("media")?.opt("cover")
+                        if (cover != null && cover != JSONObject.NULL) items.put(cover)
+                    }
+                }
+                packs.put(JSONObject().put("name", p.opt("name") ?: JSONObject.NULL).put("items", items))
+            }
+            JSONObject().put("packs", packs).toString()
+        } catch (e: Exception) { jsonError(e.message ?: "catalogue stickers failed") }
+    }
+
+    /** GET /api/catalogue/manuals → { manuals: [{ id, title, type, lang, file }] } */
+    @JavascriptInterface
+    fun catalogueManuals(): String {
+        return try {
+            val ctx = AppContextHolder.ctx ?: return jsonError("no context")
+            val arr = JSONArray()
+            for (r in catalogueRows(ctx, "manuals")) {
+                arr.put(JSONObject()
+                    .put("id", r.opt("id") ?: JSONObject.NULL)
+                    .put("title", r.opt("title") ?: JSONObject.NULL)
+                    .put("type", r.opt("type") ?: JSONObject.NULL)
+                    .put("lang", r.opt("lang") ?: JSONObject.NULL)
+                    .put("file", r.opt("manualFile") ?: JSONObject.NULL))
+            }
+            JSONObject().put("manuals", arr).toString()
+        } catch (e: Exception) { jsonError(e.message ?: "catalogue manuals failed") }
+    }
+
+    // ---- /api/proxy (hot-link-blocked vendor images) -------------------
+    //
+    // Upstream restricts the proxy to https luckjingle.com URLs and returns the image
+    // bytes. Same contract here. Two paths:
+    //   1. local cache: if the URL is in the scraper's `_assets` table, serve that file
+    //      (no network, works offline);
+    //   2. otherwise fetch over HTTP(S) (INTERNET permission is already in the manifest).
+    // Called from shouldInterceptRequest (background thread), so blocking I/O is fine.
+
+    data class ProxyResult(val bytes: ByteArray, val mime: String, val status: Int, val error: String?)
+
+    /** Resolve the local scraper asset file for a URL (via the _assets table), if any. */
+    private fun catalogueAssetFile(ctx: Context, url: String): File? {
+        val dbFile = catalogueDbFile(ctx)
+        if (!dbFile.exists()) return null
+        var db: android.database.sqlite.SQLiteDatabase? = null
+        try {
+            db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+            )
+            db.rawQuery("SELECT file FROM \"_assets\" WHERE url=?", arrayOf(url)).use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0) ?: return null
+                    // scraper stores a bare filename under assets/
+                    val f = File(catalogueAssetsDir(ctx), File(name).name)
+                    if (f.exists()) return f
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { db?.close() } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    /**
+     * GET /api/proxy?url=…  — only https://…luckjingle.com URLs (same gate as server.ts).
+     * Returns bytes + mime, or an error JSON with a status code.
+     */
+    fun proxyFetch(url: String): Array<Any?> {
+        if (!url.startsWith("https://") || !url.contains("luckjingle.com")) {
+            return arrayOf<Any?>("", "application/json", 400, "{\"error\":\"only luckjingle https URLs\"}")
+        }
+        val ctx = AppContextHolder.ctx
+        // 1) local cache first (offline, no network)
+        if (ctx != null) {
+            val cached = catalogueAssetFile(ctx, url)
+            if (cached != null) {
+                val cachedBytes: ByteArray? = try { cached.readBytes() } catch (_: Exception) { null }
+                if (cachedBytes != null) {
+                    return arrayOf<Any?>(cachedBytes, mimeFor(cached.name), 200, null)
+                }
+            }
+        }
+        // 2) network fetch
+        return try {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 15000
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", "FicheroStudio/1.0")
+            conn.instanceFollowRedirects = true
+            try {
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+                val ctype = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifEmpty {
+                    val ext = url.lowercase().substringBefore('?').substringAfterLast('.')
+                    when (ext) {
+                        "jpg", "jpeg" -> "image/jpeg"
+                        "svg" -> "image/svg+xml"
+                        "pdf" -> "application/pdf"
+                        else -> "image/png"
+                    }
+                }
+                if (status in 200..299) arrayOf<Any?>(bytes, ctype, status, null)
+                else arrayOf<Any?>(bytes, ctype, status, "{\"error\":\"upstream $status\"}")
+            } finally {
+                try { conn.disconnect() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            arrayOf<Any?>(ByteArray(0), "application/json", 502, "{\"error\":\"proxy fetch failed\"}")
+        }
+    }
 }
 
 /** Holds the application context for the JS-interface objects (set in MainActivity.onCreate). */

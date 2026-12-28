@@ -122,6 +122,38 @@ class MainActivity : AppCompatActivity() {
                 val path = request.url.path ?: return null
                 if (!path.startsWith("/api/")) return null
 
+                // /api/proxy?url=… — hot-link-blocked vendor images, fetched server-side
+                // (the catalogue) and returned as bytes. <img src> loads go through the
+                // WebView network stack (not fetch()), so they must be answered here.
+                // Runs on this background thread — blocking network I/O is fine.
+                if (path == "/api/proxy") {
+                    if (!(request.method.equals("GET", true) || request.method.equals("HEAD", true))) {
+                        return WebResourceResponse(
+                            "application/json", "utf-8", 405, "Method Not Allowed",
+                            mapOf("Cache-Control" to "no-store"),
+                            ByteArrayInputStream("{\"error\":\"GET only\"}".toByteArray()),
+                        )
+                    }
+                    val target = request.url.getQueryParameter("url") ?: ""
+                    val r = LocalStudioApi.proxyFetch(target)
+                    val bytes = r[0] as ByteArray
+                    val mime = r[1] as String
+                    val status = r[2] as Int
+                    val err = r[3] as String?
+                    val body = if (err != null && bytes.isEmpty()) err.toByteArray() else bytes
+                    return WebResourceResponse(
+                        mime,
+                        if (mime.startsWith("image/") || mime == "application/pdf") null else "utf-8",
+                        status,
+                        if (status in 200..299) "OK" else "Error",
+                        mapOf(
+                            "Cache-Control" to "public, max-age=86400",
+                            "Access-Control-Allow-Origin" to "*",
+                        ),
+                        ByteArrayInputStream(body),
+                    )
+                }
+
                 // Binary asset GETs (images/fonts) are loaded by the WebView network stack
                 // (<img src>, FontFace url()), not by our fetch shim — answer them locally.
                 if (request.method.equals("GET", true) || request.method.equals("HEAD", true)) {

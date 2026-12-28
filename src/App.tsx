@@ -23,6 +23,7 @@ import {
   ChevronDown,
   ChevronUp,
   Layers,
+  Library,
 } from 'lucide-react';
 import {
   DOTS_PER_MM,
@@ -100,6 +101,7 @@ import {
 import { SAMPLE_SVG_MARKUP, sanitizeSvgMarkup } from './utils/svgSanitizer';
 import { BUILTIN_PRESETS, cloneStyleConfig } from './markdown/themes';
 import { AddPalette } from './components/AddPalette';
+import { CataloguePanel } from './components/CataloguePanel';
 import { SheetSetupPanel } from './components/SheetSetupPanel';
 import { SnippetsPanel } from './components/SnippetsPanel';
 import { BottomPanel } from './components/BottomPanel';
@@ -132,7 +134,7 @@ export default function App() {
   );
   const [scene, setScene] = useState<LabelScene>(() => loadPersistedScene());
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [leftRailTab, setLeftRailTab] = useState<'sheet' | 'add' | 'snippets' | null>(null);
+  const [leftRailTab, setLeftRailTab] = useState<'sheet' | 'add' | 'catalogue' | 'snippets' | null>(null);
   const [sheetPresets, setSheetPresets] = useState<SheetPreset[]>(() => loadSheetPresets());
   const [imageToolTab, setImageToolTab] = useState<ImageToolTab>('adjust');
 
@@ -1005,6 +1007,32 @@ export default function App() {
       }
     },
     [scene.label.w, scene.label.h, pushHistory, showToast, refreshServerAssets]
+  );
+
+  // Vendor catalogue: a picked preview (/api/proxy?url=… or a catalogue image URL) is
+  // fetched, stored as a normal managed asset, then inserted as an image element.
+  const handleCatalogueInsert = useCallback(
+    async (src: string, name: string) => {
+      if (!src) {
+        showToast('No preview available for this item');
+        return;
+      }
+      try {
+        const resp = await fetch(src);
+        if (!resp.ok) throw new Error(`Preview fetch failed (HTTP ${resp.status})`);
+        const blob = await resp.blob();
+        const type = blob.type || 'image/png';
+        const safeName = (name || 'catalogue').replace(/[^\w.\- ]+/g, '_').slice(0, 60) || 'catalogue';
+        const ext = type.includes('jpeg') ? 'jpg' : type.includes('svg') ? 'svg' : type.includes('webp') ? 'webp' : 'png';
+        const file = new File([blob], `${safeName}.${ext}`, { type });
+        const up = await uploadImageAsset(file);
+        insertImageData(up.url, up.naturalW, up.naturalH, `Catalogue: ${name || safeName}`);
+        void refreshServerAssets();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Catalogue image failed');
+      }
+    },
+    [insertImageData, refreshServerAssets, showToast]
   );
 
   const handleReplaceImage = useCallback(
@@ -2048,6 +2076,16 @@ export default function App() {
     />
   );
 
+  const renderCatalogueContent = (isSheet: boolean) => (
+    <CataloguePanel
+      onInsertImage={(src, name) => {
+        void handleCatalogueInsert(src, name);
+        if (isSheet) setLeftRailTab(null);
+      }}
+      onToast={showToast}
+    />
+  );
+
   const renderInspectorContent = (isSheet: boolean) => (
     <InspectorPanel
       isSheet={isSheet}
@@ -2284,6 +2322,18 @@ export default function App() {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setLeftRailTab((cur) => (cur === 'catalogue' ? null : 'catalogue'))}
+            title="Vendor catalogue (templates / fonts / stickers)"
+            aria-label="Vendor catalogue"
+            aria-pressed={leftRailTab === 'catalogue'}
+            className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+              leftRailTab === 'catalogue' ? 'bg-[#e85d2a] text-white' : 'text-[#98a0ae] hover:text-white hover:bg-[#22252e]'
+            }`}
+          >
+            <Library className="w-4 h-4" />
+          </button>
         </nav>
 
         {/* Desktop Left Flyout Drawer (Sheet | Add | Snippets) */}
@@ -2304,6 +2354,17 @@ export default function App() {
         {leftRailTab === 'snippets' && (
           <div className="hidden min-[900px]:flex z-10">{renderSnippetsContent(false)}</div>
         )}
+        {leftRailTab === 'catalogue' && (
+          <>
+            <div
+              className="hidden min-[900px]:block fixed inset-0 z-30"
+              onClick={() => setLeftRailTab(null)}
+            />
+            <div className="hidden min-[900px]:block absolute left-[68px] top-2.5 z-40">
+              {renderCatalogueContent(false)}
+            </div>
+          </>
+        )}
 
         {/* Mobile/Narrow Left Rail Drawer Overlay (< 900px) */}
         {leftRailTab && (
@@ -2323,6 +2384,8 @@ export default function App() {
                       ? 'Sheet Setup'
                       : leftRailTab === 'add'
                       ? 'Add Element'
+                      : leftRailTab === 'catalogue'
+                      ? 'Vendor Catalogue'
                       : 'Snippets & Clipboard'}
                   </span>
                   <button
@@ -2339,6 +2402,8 @@ export default function App() {
                 ? renderSheetSetupContent(true)
                 : leftRailTab === 'add'
                 ? renderAddPaletteContent(true)
+                : leftRailTab === 'catalogue'
+                ? renderCatalogueContent(true)
                 : renderSnippetsContent(true)}
             </div>
           </div>
