@@ -62,3 +62,14 @@ cert)` from Python to pass the key/cert.
 
 The signing key is NOT in this repo (`CN=Fichero Studio`, RSA-2048). An APK signed with a
 new key installs as a fresh app, not an update.
+
+## Bundled assets (`src/main/assets/www/`)
+
+The shipped APK serves the **Dec-26 final compiled frontend** from `assets/www/`:
+`index-Cfpt6vHE.js` (963,037 B) + `index-Y0Cvq_Pb.css` (44,550 B). Those are the real
+final build (the `fs-*` toolbar redesign). They are **not** the source in `src/` — the
+source tree is the older editable state, and the final App.tsx/index.css source was never
+recovered. See `src/main/assets/www/README.md`.
+
+So: `npx vite build` from `src/` gives the *older* UI. To ship the final UI, use the
+bundled assets as-is (that is what the released APK does).
