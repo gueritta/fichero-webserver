@@ -49,7 +49,7 @@ function storedPref(): TransportKind | null {
 }
 
 export function hasWebBluetooth(): boolean {
-  return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+  return (typeof navigator !== 'undefined' && 'bluetooth' in navigator) || !!(window as any).AndroidBle;
 }
 
 /** Is the bridge actually reachable? (quick /health probe; never throws). */

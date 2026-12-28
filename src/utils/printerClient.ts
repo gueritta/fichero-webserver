@@ -76,6 +76,10 @@ export class PrinterClient {
     return this.webble.isConnected();
   }
 
+  webbleDiag(): string {
+    return this.webble.diag();
+  }
+
   /** Ask the browser to pick a printer and connect (Web Bluetooth only). */
   async connectWebBle(): Promise<void> {
     await this.webble.connect();
@@ -181,3 +185,31 @@ export class PrinterClient {
 
 /** Shared instance. */
 export const printerClient = new PrinterClient();
+
+/** Head widths (dots) the bridge knows for this firmware family, from `GET /head-widths`.
+ *  Returns null when the bridge is offline / Web Bluetooth / the endpoint is missing —
+ *  the Studio then simply keeps the manual width field. */
+export interface HeadWidths {
+  default: number;
+  widths: Record<string, string>;
+}
+
+export async function fetchHeadWidths(): Promise<HeadWidths | null> {
+  if (!printerClient.getChoice()) await printerClient.detect();
+  if (printerClient.getTransportKind() !== 'bridge') return null;
+  const base = normalizeBridgeUrl(printerClient.getChoice()?.bridgeUrl || '');
+  if (!base) return null;
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 3000);
+    const resp = await fetch(`${base}/head-widths`, { signal: ctl.signal });
+    clearTimeout(t);
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as HeadWidths;
+    if (!data || typeof data.default !== 'number' || !data.widths) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+

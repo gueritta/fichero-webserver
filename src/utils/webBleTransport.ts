@@ -50,18 +50,55 @@ export class WebBleTransport {
   private waiters: Array<() => void> = [];
   private discarded = false;
   private connected = false;
+  private printing = false;
 
   isSupported(): boolean {
-    return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+    if (typeof navigator !== 'undefined' && 'bluetooth' in navigator) return true;
+    return this.hasNativeBridge();
+  }
+
+  /** WebView Android : pont BLE natif injecté par l'APK (`window.AndroidBle`). */
+  private native(): AnyBluetooth | null {
+    const w = (typeof window !== 'undefined' ? window : null) as AnyBluetooth;
+    return w && w.AndroidBle ? w.AndroidBle : null;
+  }
+
+  private hasNativeBridge(): boolean {
+    const n = this.native();
+    if (!n) return false;
+    // le pont natif est là → Web Bluetooth « logique » disponible.
+    // (isAvailable() peut être false si le Bluetooth système est éteint : on
+    //  laisse le bouton actif et c'est connect() qui signalera l'erreur.)
+    return typeof n.write === 'function';
   }
 
   isConnected(): boolean {
     return this.connected;
   }
 
+  /** One-line bridge status for the UI (ccc writes, notifications, credit, mtu). */
+  diag(): string {
+    const n = this.native();
+    if (n && typeof n.diag === 'function') {
+      try {
+        return `native: ${String(n.diag())}`;
+      } catch {
+        return 'native: diag unavailable';
+      }
+    }
+    return `web: credit=${this.credit} mtu=${this.mtu}`;
+  }
+
   /** Prompt the user to pick a print device, connect, and subscribe. */
   async connect(): Promise<void> {
     if (!this.isSupported()) throw new Error(WEB_BLE_ERROR.NOT_SUPPORTED);
+
+    // Chemin WebView Android : pont natif BluetoothGatt.
+    if (!(typeof navigator !== 'undefined' && 'bluetooth' in navigator) && this.hasNativeBridge()) {
+      await this.connectNative();
+      return;
+    }
+
     const bt = (navigator as unknown as { bluetooth: AnyBluetooth }).bluetooth;
 
     // Prefer the 0000ff00 service; fall back to any device so a noisy scan
@@ -112,7 +149,69 @@ export class WebBleTransport {
     });
   }
 
+
+  // ---- pont natif Android (WebView) ----------------------------------
+
+  private async connectNative(): Promise<void> {
+    const n = this.native()!;
+    // Bind the notification handler BEFORE the connect: the printer sends its
+    // ff03 credit/MTU frames as soon as we subscribe, and we must not miss them.
+    this.bindNativeNotifications();
+    if (typeof n.pick === 'function') {
+      const ok = n.pick();
+      if (!ok) throw new Error(n.error?.() || WEB_BLE_ERROR.NO_DEVICE);
+    }
+    // attente de la connexion GATT (isReady) — 12 s max
+    const t0 = Date.now();
+    while (!n.isReady()) {
+      if (Date.now() - t0 > 12000) throw new Error(n.error?.() || WEB_BLE_ERROR.NO_DEVICE);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    this.connected = true;
+    this.replyBuf = [];
+    this.discarded = false;
+  }
+
+  private nativeBound = false;
+
+  private bindNativeNotifications(): void {
+    if (this.nativeBound) return;
+    this.nativeBound = true;
+    const w = window as unknown as { __ficheroBleNotify?: (uuid: string, hex: string) => void };
+    w.__ficheroBleNotify = (uuid: string, hex: string) => {
+      const bytes = hex.match(/../g)?.map((h) => parseInt(h, 16)) ?? [];
+      const u = uuid.toLowerCase();
+      // NB: the full UUID is `0000ff01-0000-1000-8000-00805f9b34fb` — it ENDS in
+      // `34fb`, so match on the embedded short form, not the tail.
+      if (u.includes('ff01')) {
+        for (const x of bytes) this.replyBuf.push(x);
+        this.ingestReport(bytes);
+      } else if (u.includes('ff03')) {
+        if (bytes[0] === 0x01) {
+          this.credit += bytes[1] || 0;
+          this.wakeWaiters();
+        } else if (bytes[0] === 0x02 && bytes.length >= 3) {
+          this.mtu = bytes[1] | (bytes[2] << 8);
+          this.wakeWaiters();
+        }
+      }
+    };
+  }
+
+  private nativeWrite(part: Uint8Array): void {
+    const n = this.native();
+    if (!n) return;
+    let hex = '';
+    for (const b of part) hex += b.toString(16).padStart(2, '0');
+    n.write(hex);
+  }
+
   async disconnect(): Promise<void> {
+    if (this.native()) {
+      this.native()!.disconnect?.();
+      this.connected = false;
+      return;
+    }
     try {
       if (this.device?.gatt?.connected) this.device.gatt.disconnect();
     } catch {
@@ -120,6 +219,7 @@ export class WebBleTransport {
     }
     this.connected = false;
   }
+
 
   // ---- helpers ---------------------------------------------------------
 
@@ -169,9 +269,23 @@ export class WebBleTransport {
     for (let i = 0; i < data.length; i += size) {
       if (this.discarded) throw new Error('Printer is discarding data (FF 10) — aborting.');
       if (useCredit) await this.waitCredit();
-      await this.writePart(data.subarray(i, i + size));
+      if (this.native() && !(typeof navigator !== 'undefined' && 'bluetooth' in navigator)) {
+        this.nativeWrite(data.subarray(i, i + size));
+      } else {
+        await this.writePart(data.subarray(i, i + size));
+      }
       if (i % (size * 20) === 0) await new Promise((r) => setTimeout(r, 5));
     }
+  }
+
+  /** Poll replyBuf until the printer's stop ack (0xAA / "OK") shows up. */
+  private async waitAck(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.completionOk()) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return this.completionOk();
   }
 
   private ingestReport(data: number[]): void {
@@ -200,6 +314,9 @@ export class WebBleTransport {
 
   async readInfo(): Promise<WebBlePrinterInfo> {
     if (!this.isConnected()) return { online: false, battery: null, model: null, version: null, serial: null };
+    // Never run status queries in the middle of a raster job: the 15 s poll would
+    // interleave `10 FF 20 F0` bytes into the GS v 0 stream and corrupt the print.
+    if (this.printing) return { online: true, battery: null, model: null, version: null, serial: null };
     try {
       const model = await this.query([0x10, 0xff, 0x20, 0xf0]);
       const version = await this.query([0x10, 0xff, 0x20, 0xf1]);
@@ -224,6 +341,7 @@ export class WebBleTransport {
   /** pages: [base64(raw_bitmap), wBytes, height]; builds the GS v 0 header. */
   async printPages(pages: Array<[string, number, number]>, copies = 1): Promise<{ ok: boolean; pages: number; error: string }> {
     if (!this.isConnected()) return { ok: false, pages: 0, error: WEB_BLE_ERROR.NOT_CONNECTED };
+    this.printing = true;
     try {
       const decoded = pages.map(([b64, w, h]) => ({
         bitmap: this.b64ToBytes(b64),
@@ -249,32 +367,48 @@ export class WebBleTransport {
 
           this.discarded = false;
           this.replyBuf = [];
+          // A finished job leaves unspent credit behind (the printer keeps granting
+          // `01 03` while the raster drains). Carrying that into the next job lets the
+          // whole raster fire with no pacing — reset the bookkeeping per job (bridge.py).
+          this.credit = 0;
           await this.writeBytes(new Uint8Array(12));            // wakeup
           await new Promise((r) => setTimeout(r, 150));
           await this.writeBytes(new Uint8Array([0x10, 0xff, 0xfe, 0x01])); // enable
           await new Promise((r) => setTimeout(r, 150));
+          await this.writeBytes(new Uint8Array([0x10, 0xff, 0x10, 0x03, 0x01])); // paper type: label
+          await new Promise((r) => setTimeout(r, 50));
           await this.writeBytes(job, true);                      // credit-gated raster
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 500));
           await this.writeBytes(new Uint8Array([0x1b, 0x4a, 0x50])); // feed
-          await new Promise((r) => setTimeout(r, 150));
           await this.writeBytes(new Uint8Array([0x10, 0xff, 0xfe, 0x45])); // stop
-          await new Promise((r) => setTimeout(r, 600));
+          // bridge.py: wait up to 10 s for the `aa`/OK ack, retry stop once.
+          let acked = await this.waitAck(10000);
+          if (!acked) {
+            this.replyBuf = [];
+            await this.writeBytes(new Uint8Array([0x10, 0xff, 0xfe, 0x45])); // stop again
+            acked = await this.waitAck(8000);
+          }
 
-          if (!this.completionOk()) okAll = false;
+          if (!acked) okAll = false;
           if (this.discarded) okAll = false;
         }
       }
       return { ok: okAll, pages: decoded.length * Math.max(1, copies), error: okAll ? '' : 'printer did not ack (no AA/OK)' };
     } catch (e) {
       return { ok: false, pages: 0, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      this.printing = false;
     }
   }
 
-  /** SDK filter: first byte 0xAA, or the text "OK" somewhere in the buffer. */
+  /** SDK filter (AiYinA4Device.stopPrintJobLuck.isFilter), matching the
+   *  hardware-verified `ble-web` logic: a frame whose FIRST byte is 0xAA, or the
+   *  text "OK". An FF head is an error frame, not success. Interleaved FB xx
+   *  status frames (e.g. `fb 00 aa fb 02`) are tolerated by scanning for any AA. */
   private completionOk(): boolean {
     const b = this.replyBuf;
-    if (b.length && b[0] === 0xaa) return true;
-    for (let i = 0; i + 1 < b.length; i++) if (b[i] === 0xaa && b[i + 1] !== 0x00) return true;
+    if (b.length && (b[0] === 0xaa || b[0] === 0xff)) return b[0] === 0xaa;
+    for (let i = 0; i + 1 < b.length; i++) if (b[i] === 0xaa) return true;
     for (let i = 0; i + 1 < b.length; i++) if (b[i] === 0x4f && b[i + 1] === 0x4b) return true;
     return false;
   }

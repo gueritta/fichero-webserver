@@ -9,6 +9,7 @@ export const MM_TO_PT = 72 / 25.4; // ~2.8346 pt/mm
 export type DitherMode = 'threshold' | 'floyd';
 export type ElementType = 'text' | 'counter' | 'shape' | 'barcode' | 'image' | 'markdown' | 'svg';
 export type ShapeKind = 'line' | 'rect' | 'ellipse';
+export type ShapeDash = 'solid' | 'dashed' | 'dotted' | 'dashdot' | 'none';
 export type BarcodeFormat = 'code128' | 'code39' | 'ean13' | 'ean8' | 'upca' | 'itf' | 'qr';
 export type TextAlign = 'left' | 'center' | 'right';
 export type VerticalAlign = 'top' | 'middle' | 'bottom';
@@ -166,7 +167,8 @@ export interface ShapeElement extends BaseElement {
   h: number;
   stroke: number; // mm
   fill?: boolean;
-  dashed?: boolean;
+  dashed?: boolean; // legacy on/off — prefer `dash`
+  dash?: ShapeDash; // border style: solid / dashed / dotted / dashdot / none
   radius?: number; // mm for rect
 }
 
@@ -326,7 +328,7 @@ export interface RenderResult {
   warnings?: Record<string, string[]>; // elementId -> thermal safety warnings
 }
 
-export type LeftTab = 'add' | 'label' | 'snippets' | 'history' | 'queue';
+export type LeftTab = 'add' | 'label' | 'catalogue' | 'snippets' | 'history' | 'queue';
 export type InspectorMode = 'element' | 'sheet';
 export type ToolDrawerTab = 'snippets' | 'jobs';
 export type JobsSubTab = 'history' | 'queue';
